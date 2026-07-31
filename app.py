@@ -1,14 +1,18 @@
 """
-Asset Compressor — Gradio (Hugging Face Spaces) version.
+Asset Compressor — Gradio (Hugging Face Spaces / Render / anywhere) version.
 
 Migrated from the browser-side ffmpeg.wasm + jSquash implementation to a
-server-side pipeline that shells out to the real `ffmpeg` binary (via
+server-side pipeline that shells out to a real ffmpeg binary (via
 subprocess). Same levels, same bitrates/CRF/quality values, same
 "same filename & format, just smaller" behaviour, same batch → ZIP flow.
 
-Requires:
-  - requirements.txt : gradio, Pillow
-  - packages.txt      : ffmpeg   (apt package, installed automatically by HF Spaces)
+ffmpeg binary: uses the `imageio-ffmpeg` package, which bundles a portable,
+statically-linked ffmpeg executable installed via plain `pip install` — no
+apt-get, no root, no Docker, no packages.txt needed. This makes the app
+deployable on a plain "native Python" host (e.g. Render's non-Docker Web
+Service) using nothing but requirements.txt.
+
+Requires: requirements.txt only (gradio, Pillow, imageio-ffmpeg, ...)
 """
 
 import os
@@ -20,6 +24,30 @@ from pathlib import Path
 
 import gradio as gr
 from PIL import Image
+import imageio_ffmpeg
+
+# Portable ffmpeg binary bundled by imageio-ffmpeg — downloaded on first
+# import / first pip install, works with no system package manager access.
+FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
+
+# Optional ZeroGPU support: free HF accounts can only create Gradio Spaces on
+# ZeroGPU hardware, which requires at least one @spaces.GPU-decorated function
+# to pass its startup check. Our processing is 100% CPU (ffmpeg/Pillow) — the
+# decorator just "reserves" a brief GPU slot per call, it doesn't change what
+# the code does. Guarded by the SPACE_ID env var (only set on HF Spaces) so
+# this stays a true no-op anywhere else (Render, local, etc.), even if the
+# `spaces` package happens to be installed there too.
+if os.environ.get("SPACE_ID"):
+    try:
+        import spaces
+        def gpu_task(fn):
+            return spaces.GPU(duration=120)(fn)
+    except ImportError:
+        def gpu_task(fn):
+            return fn
+else:
+    def gpu_task(fn):
+        return fn
 
 # ------------------------------------------------------------------
 # Shared level tables (kept identical to the old compressor.js LEVELS)
@@ -66,7 +94,7 @@ def format_bytes(n: int) -> str:
 
 def run_ffmpeg(args: list[str]) -> None:
     proc = subprocess.run(
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
+        [FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error", *args],
         capture_output=True,
         text=True,
     )
@@ -175,14 +203,17 @@ def run_batch(files, level_label, levels_table, compress_fn, zip_name):
 # Gradio callbacks
 # ------------------------------------------------------------------
 
+@gpu_task
 def do_audio(files, level):
     return run_batch(files, level, AUDIO_LEVELS, compress_audio_file, "compressed-audio.zip")
 
 
+@gpu_task
 def do_video(files, level):
     return run_batch(files, level, VIDEO_LEVELS, compress_video_file, "compressed-video.zip")
 
 
+@gpu_task
 def do_image(files, level):
     return run_batch(files, level, IMAGE_LEVELS, compress_image_file, "compressed-images.zip")
 
@@ -247,4 +278,5 @@ with gr.Blocks(title="Asset Compressor") as demo:
     )
 
 if __name__ == "__main__":
-    demo.launch()
+    port = int(os.environ.get("PORT", 7860))
+    demo.launch(server_name="0.0.0.0", server_port=port)
